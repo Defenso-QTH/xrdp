@@ -1,0 +1,118 @@
+.\" Copyright (C) 2026 Quentin Thébault <quentin.thebault@defenso.fr>
+.\"
+.\" Licensed under the Apache License, Version 2.0 (the "License");
+.\" you may not use this file except in compliance with the License.
+.\" You may obtain a copy of the License at
+.\"
+.\"     http://www.apache.org/licenses/LICENSE-2.0
+.\"
+.\" Unless required by applicable law or agreed to in writing, software
+.\" distributed under the License is distributed on an "AS IS" BASIS,
+.\" WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+.\" See the License for the specific language governing permissions and
+.\" limitations under the License.
+.\"
+.Dd December 9, 2026
+.Dt XRDP-WEBAUTHN 1
+.Os
+.Sh NAME
+.Nm xrdp-webauthn
+.Nd WebAuthn redirection agent for xrdp sessions
+.Sh SYNOPSIS
+.Nm
+.Op Fl dfU
+.Op Fl s Ar socket
+.Op Fl x Ar path
+.Sh DESCRIPTION
+.Nm
+runs inside an xrdp session, as the session user.
+It lets browsers and
+.Xr libfido2 3
+applications in the session use the security key attached to the RDP client
+machine.
+.Pp
+The agent asks
+.Xr xrdp-webauthnd 8
+for a virtual FIDO device owned by the session user, speaks CTAPHID on it,
+and forwards CTAP2 makeCredential and getAssertion requests to the RDP
+client over the
+.Qq WebAuthN_Channel
+dynamic virtual channel (MS-RDPEWA).
+The client, which must support this channel (the FreeRDP client does), talks
+to the key and asks for the PIN and the touch.
+.Pp
+getInfo is answered locally.
+It advertises FIDO_2_0, no client PIN protocol (the PIN is requested by the
+client machine) and no U2F.
+CTAPHID cancel is forwarded to the client.
+.Pp
+The device stays in place for as long as the agent runs, whether a client
+is connected or not: browsers look for devices when a request starts, and
+are not told about a virtual device that appears later.
+A request made while no client is connected waits for the next one, for up
+to 2 minutes, and a request that was out at a client that went away is sent
+again to the next one.
+.Pp
+Unless
+.Fl f
+is given, the agent runs as two processes.
+The worker connects to the daemon, which creates the device, and then enters
+.Xr capsicum 4
+mode with its descriptors limited to read, write and event rights.
+All data received from the device and from the client is parsed in that
+sandbox.
+The supervisor starts the worker, and starts it again 5 seconds after it
+exits, until it receives
+.Dv SIGTERM
+or the session ends.
+It follows the client connection state and, each time a client connects,
+opens the channel and passes it to the worker.
+The worker first sends an API version request on a new channel; if the
+client does not answer within 5 seconds, the channel is closed and opened
+again 5 seconds later.
+.Pp
+The options are as follows:
+.Bl -tag -width indent
+.It Fl d
+Debug.
+Also log to standard error.
+.It Fl f
+Do not supervise: open the channel and run the worker once, in the
+foreground, until the channel fails.
+The client connection state is not followed.
+.It Fl s Ar socket
+Path of the
+.Xr xrdp-webauthnd 8
+socket.
+The default is
+.Pa /var/run/xrdp/webauthn.sock .
+.It Fl U
+Continue unsandboxed if the kernel has no capability mode.
+For debugging only.
+.It Fl x Ar path
+Use the unix stream socket
+.Ar path
+in place of the xrdpapi channel.
+Used with the
+.Nm fake_client
+test program, which plays the RDP client.
+.El
+.Sh STARTING THE AGENT
+Start it once per session, in the background, from the session startup
+script (for example
+.Pa ~/.xinitrc ,
+.Pa startwm.sh
+or the window manager autostart), after the channel server is running:
+.Bd -literal -offset indent
+xrdp-webauthn &
+.Ed
+.Sh FILES
+.Bl -tag -width indent
+.It Pa /var/run/xrdp/webauthn.sock
+Default socket of the daemon.
+.El
+.Sh SEE ALSO
+.Xr cuse 3 ,
+.Xr xrdp-webauthnd 8
+.Sh AUTHORS
+.An Quentin Th\(`ebault Aq Mt quentin.thebault@defenso.fr
