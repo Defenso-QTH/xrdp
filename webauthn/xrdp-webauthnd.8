@@ -1,0 +1,102 @@
+.\" Copyright (C) 2026 Quentin Thebault <quentin.thebault@defenso.fr>
+.\"
+.\" Licensed under the Apache License, Version 2.0 (the "License");
+.\" you may not use this file except in compliance with the License.
+.\" You may obtain a copy of the License at
+.\"
+.\"     http://www.apache.org/licenses/LICENSE-2.0
+.\"
+.\" Unless required by applicable law or agreed to in writing, software
+.\" distributed under the License is distributed on an "AS IS" BASIS,
+.\" WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+.\" See the License for the specific language governing permissions and
+.\" limitations under the License.
+.\"
+.Dd December 4, 2026
+.Dt XRDP-WEBAUTHND 8
+.Os
+.Sh NAME
+.Nm xrdp-webauthnd
+.Nd virtual FIDO HID device daemon for xrdp WebAuthn redirection
+.Sh SYNOPSIS
+.Nm
+.Op Fl dU
+.Op Fl p Ar pidfile
+.Op Fl s Ar socket
+.Sh DESCRIPTION
+The
+.Nm
+daemon runs as root and creates virtual FIDO HID devices with
+.Xr cuse 3 .
+It lets applications in an xrdp session, such as web browsers and
+.Xr fido2-token 1 ,
+talk CTAPHID to a security key attached to the remote RDP client.
+The daemon only relays 64 byte HID reports between a device
+.Pa /dev/uhidN
+and the per-session
+.Nm xrdp-webauthn
+agent.
+It never parses CTAPHID or CBOR.
+.Pp
+The agent connects to a
+.Dv SOCK_SEQPACKET
+unix socket.
+For each connection the daemon creates one device, owned by the uid and gid
+of the connecting process (as returned by
+.Xr getpeereid 3 )
+with mode 0600, and sends a
+.Dq hello
+message naming it.
+The device exists exactly as long as the connection.
+A device can be opened by one process at a time.
+The first unused name counting down from
+.Pa uhid63
+is used.
+At most two devices per uid and sixteen in total are created; further
+connections are closed immediately.
+Input reports are queued up to 128 per device, further reports are dropped
+and logged.
+Any malformed message from the agent closes its connection.
+.Pp
+The daemon enters capability mode
+.Xr capsicum 4
+after start-up.
+The cuse(3) kernel interface requires root privilege for every device
+creation and removal, so the daemon keeps uid 0 but is confined to the
+descriptors it already holds, each with minimal rights.
+Messages are logged with
+.Xr syslog 3 .
+.Pp
+The options are as follows:
+.Bl -tag -width indent
+.It Fl d
+Debug: stay in the foreground and also log to standard error.
+.It Fl p Ar pidfile
+Write the process id to
+.Ar pidfile .
+.It Fl s Ar socket
+Listen on
+.Ar socket
+instead of
+.Pa /var/run/xrdp/webauthn.sock .
+The socket is created with mode 0666, access control is by peer uid.
+.It Fl U
+Continue without capability mode if the kernel does not support it.
+Intended for debugging only.
+.El
+.Sh FILES
+.Bl -tag -width ".Pa /var/run/xrdp/webauthn.sock"
+.It Pa /var/run/xrdp/webauthn.sock
+Default agent socket.
+.It Pa /dev/uhidN
+Devices created by the daemon.
+.El
+.Sh SEE ALSO
+.Xr cuse 3 ,
+.Xr capsicum 4 ,
+.Xr rc.conf 5 ,
+.Xr xrdp 8
+.Sh SECURITY CONSIDERATIONS
+The daemon runs as root and trusts nothing received on the socket: every
+message is length and type checked and the per-device queue is bounded.
+A local user can create at most two devices, always owned by that user.
