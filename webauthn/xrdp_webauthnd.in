@@ -1,0 +1,47 @@
+#!/bin/sh
+
+# PROVIDE: xrdp_webauthnd
+# REQUIRE: DAEMON
+# BEFORE: LOGIN
+# KEYWORD: shutdown
+#
+# Add the following lines to /etc/rc.conf to enable xrdp-webauthnd:
+#
+# xrdp_webauthnd_enable (bool):  Set to YES to enable the WebAuthn
+#                                redirection daemon. Default: NO
+# xrdp_webauthnd_flags (str):    Extra arguments, e.g. "-s /path/to/socket".
+#                                Default: ""
+#
+# The daemon creates /dev/uhidN devices with cuse(3), so the cuse kernel
+# module is loaded by rc.subr (required_modules).
+
+. /etc/rc.subr
+
+name="xrdp_webauthnd"
+rcvar="${name}_enable"
+
+load_rc_config $name
+
+: ${xrdp_webauthnd_enable:="NO"}
+
+command="@sbindir@/xrdp-webauthnd"
+pidfile="/var/run/xrdp-webauthnd.pid"
+command_args="-p ${pidfile}"
+required_modules="cuse"
+extra_commands=""
+start_precmd="xrdp_webauthnd_prestart"
+stop_postcmd="xrdp_webauthnd_poststop"
+
+xrdp_webauthnd_prestart()
+{
+    # the daemon runs in capability mode and cannot create or remove files
+    # once started: the socket directory is prepared here
+    install -d -m 0755 -o root -g wheel @socketdir@
+}
+
+xrdp_webauthnd_poststop()
+{
+    rm -f @socketdir@/webauthn.sock "${pidfile}"
+}
+
+run_rc_command "$1"
