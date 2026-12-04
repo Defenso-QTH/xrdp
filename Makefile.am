@@ -52,6 +52,12 @@ else
 ACCELDIR =
 endif
 
+if XRDP_WEBAUTHN
+WEBAUTHNDIR = webauthn
+else
+WEBAUTHNDIR =
+endif
+
 # This should not be dictionary order but build order
 SUBDIRS = \
   third_party \
@@ -73,6 +79,7 @@ SUBDIRS = \
   instfiles \
   genkeymap \
   xrdpapi \
+  $(WEBAUTHNDIR) \
   pkgconfig \
   $(XRDPVRDIR) \
   tests \

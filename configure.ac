@@ -156,6 +156,10 @@ AC_ARG_ENABLE(ibus, AS_HELP_STRING([--enable-ibus],
               [Allow unicode input via IBus) (default: no)]),
               [], [enable_ibus=no])
 AM_CONDITIONAL(XRDP_IBUS, [test x$enable_ibus = xyes])
+AC_ARG_ENABLE(webauthn, AS_HELP_STRING([--enable-webauthn],
+              [Build WebAuthn redirection, FreeBSD only (default: no)]),
+              [], [enable_webauthn=no])
+AM_CONDITIONAL(XRDP_WEBAUTHN, [test x$enable_webauthn = xyes])
 AC_ARG_ENABLE(pixman, AS_HELP_STRING([--enable-pixman],
               [Use pixman library (default: no)]),
               [], [enable_pixman=no])
@@ -520,6 +524,19 @@ then
     [AC_MSG_ERROR([please install libmp3lame-dev or lame-devel])])
 fi
 
+# checking for WebAuthn redirection dependencies
+if test "x$enable_webauthn" = "xyes"
+then
+  if test "x$freebsd" != "xyes"
+  then
+    AC_MSG_ERROR([--enable-webauthn is only supported on FreeBSD (cuse, Capsicum)])
+  fi
+  AC_CHECK_HEADERS([cuse.h sys/capsicum.h], [],
+    [AC_MSG_ERROR([cuse.h and sys/capsicum.h are needed for --enable-webauthn])])
+  PKG_CHECK_MODULES([CBOR], [libcbor >= 0.10], [],
+    [AC_MSG_ERROR([please install libcbor for --enable-webauthn])])
+fi
+
 # checking for ibus includes
 if test "x$enable_ibus" = "xyes"
 then
@@ -711,6 +728,7 @@ AC_CONFIG_FILES([
   tools/chkpriv/Makefile
   vnc/Makefile
   xrdpapi/Makefile
+  webauthn/Makefile
   xrdp/Makefile
   xrdpvr/Makefile
   xup/Makefile
@@ -743,6 +761,7 @@ echo "  ipv6                            $enable_ipv6"
 echo "  ipv6only                        $enable_ipv6only"
 echo "  vsock                           $enable_vsock"
 echo "  ibus                            $enable_ibus"
+echo "  webauthn                        $enable_webauthn"
 echo "  auth mechanism                  $auth_mech"
 echo "  rdpsndaudin                     $enable_rdpsndaudin"
 echo "  smartcard (not for production)  $enable_smartcard"
