@@ -496,12 +496,10 @@ wa_ioctl(struct cuse_dev *dev, int fflags, unsigned long cmd, void *user_data)
             {
                 len = ugd.ugd_maxlen;
             }
-            if (len > 0)
+            /* As uhid(4): a NULL ugd_data asks for the length only.
+             * Firefox (authenticator-rs) sizes its buffer this way. */
+            if (len > 0 && ugd.ugd_data != NULL)
             {
-                if (ugd.ugd_data == NULL)
-                {
-                    return CUSE_ERR_FAULT;
-                }
                 rv = cuse_copy_out(g_report_desc, ugd.ugd_data, len);
                 if (rv != 0)
                 {
