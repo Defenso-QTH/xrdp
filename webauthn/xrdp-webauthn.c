@@ -53,6 +53,7 @@
 #include <unistd.h>
 
 #include "xrdpapi.h"
+#include "channel_defs.h"
 #include "ctaphid.h"
 #include "rdpewa.h"
 #include "webauthn_proto.h"
@@ -79,6 +80,7 @@ struct agent
     void *wts;                  /* xrdpapi channel handle, NULL with -x */
     int dvc_fd;
     int dae_fd;
+    int ses_fd;                 /* xrdpapi session state events, or -1 */
 
     /* protocol state */
     struct ctaphid hid;
@@ -287,6 +289,7 @@ dvc_open(struct agent *a)
     {
         void *info = NULL;
         unsigned int info_len = 0;
+        WTS_CONNECTSTATE_CLASS state = WTSDisconnected;
 
         a->wts = WTSVirtualChannelOpenEx(WTS_CURRENT_SESSION, CHANNEL_NAME,
                                          WTS_CHANNEL_OPTION_DYNAMIC);
@@ -305,6 +308,23 @@ dvc_open(struct agent *a)
         }
         memcpy(&a->dvc_fd, info, sizeof(int));
         WTSFreeMemory(info);
+
+        /* chansrv keeps the channel socket open, silent, when the client
+         * disconnects: watch the session state to know when it is gone */
+        if (!WTSRegisterSessionNotificationEx(WTS_CURRENT_SERVER_HANDLE,
+                                              &a->ses_fd, 0, NULL))
+        {
+            logmsg(LOG_ERR, "cannot register for session notifications");
+            return -1;
+        }
+        if (!WTSQuerySessionInformationA(WTS_CURRENT_SERVER_HANDLE,
+                                         WTS_CURRENT_SESSION, WTSConnectState,
+                                         &state, NULL, NULL) ||
+                state != WTSConnected)
+        {
+            logmsg(LOG_ERR, "no client connected");
+            return -1;
+        }
         return 0;
     }
 }
@@ -465,6 +485,7 @@ sandbox(struct agent *a)
     cap_rights_t rnone;
     cap_rights_t rerr;
     cap_rights_t rsys;
+    cap_rights_t rses;
     int maxfd = getdtablesize();
     unsigned int mode = 0;
     int fd;
@@ -479,6 +500,7 @@ sandbox(struct agent *a)
     cap_rights_init(&rnone);
     cap_rights_init(&rerr, CAP_WRITE);
     cap_rights_init(&rsys, CAP_WRITE);
+    cap_rights_init(&rses, CAP_READ, CAP_EVENT);
 
     if (maxfd > 4096)
     {
@@ -499,6 +521,10 @@ sandbox(struct agent *a)
         else if (fd == a->dae_fd)
         {
             r = &rio;
+        }
+        else if (fd == a->ses_fd)
+        {
+            r = &rses;
         }
         else if (fd == STDERR_FILENO)
         {
@@ -935,6 +961,44 @@ dvc_input(struct agent *a)
 }
 
 /*****************************************************************************/
+/* Read a session state event; returns 0 once the client is gone */
+static int
+session_connected(struct agent *a)
+{
+    struct xrdp_chan_session_state st;
+    ssize_t n = recv(a->ses_fd, &st, sizeof(st), 0);
+
+    if (n < 0 && (errno == EINTR || errno == EAGAIN))
+    {
+        return 1;
+    }
+    if (n != (ssize_t)sizeof(st))
+    {
+        /* chansrv is gone, or a short event */
+        return 0;
+    }
+    return st.is_connected != 0;
+}
+
+/*****************************************************************************/
+/* Fail a request the host is waiting for, then end the worker */
+static int
+leave(struct agent *a)
+{
+    if (ctaphid_is_pending(&a->hid))
+    {
+        respond_status(a, CTAP2_ERR_KEEPALIVE_CANCEL);
+    }
+    if (daemon_flush(a) == 0)
+    {
+        /* the device goes away with the connection: leave the
+         * host a moment to read the error */
+        usleep(300000);
+    }
+    return -1;
+}
+
+/*****************************************************************************/
 static int
 serve(struct agent *a)
 {
@@ -943,7 +1007,7 @@ serve(struct agent *a)
 
     for (;;)
     {
-        struct pollfd pfd[2];
+        struct pollfd pfd[3];
         uint64_t now = now_ms();
         int timeout = ctaphid_timeout_ms(&a->hid, now);
         int rv;
@@ -980,7 +1044,10 @@ serve(struct agent *a)
         pfd[1].fd = a->dae_fd;
         pfd[1].events = POLLIN | (a->have_held ? POLLOUT : 0);
         pfd[1].revents = 0;
-        rv = poll(pfd, 2, timeout);
+        pfd[2].fd = a->ses_fd;
+        pfd[2].events = POLLIN;
+        pfd[2].revents = 0;
+        rv = poll(pfd, 3, timeout);
         if (rv < 0 && errno != EINTR)
         {
             logmsg(LOG_ERR, "poll: %s", strerror(errno));
@@ -1003,6 +1070,12 @@ serve(struct agent *a)
                 {
                     return -1;
                 }
+            }
+            if ((pfd[2].revents & (POLLIN | POLLHUP | POLLERR)) &&
+                    !session_connected(a))
+            {
+                logmsg(LOG_NOTICE, "client disconnected, restarting");
+                return leave(a);
             }
         }
         else if (rv == 0 && a->reasm.len > 0)
@@ -1028,17 +1101,7 @@ serve(struct agent *a)
         {
             logmsg(LOG_ERR, "cancelled request not answered within %d ms, "
                    "restarting", STALE_GIVEUP_MS);
-            if (ctaphid_is_pending(&a->hid))
-            {
-                respond_status(a, CTAP2_ERR_KEEPALIVE_CANCEL);
-            }
-            if (daemon_flush(a) == 0)
-            {
-                /* the device goes away with the connection: leave the
-                 * host a moment to read the error */
-                usleep(300000);
-            }
-            return -1;
+            return leave(a);
         }
         if (daemon_flush(a) != 0)
         {
@@ -1165,6 +1228,7 @@ main(int argc, char **argv)
     a->socket_path = DEFAULT_SOCKET_PATH;
     a->dvc_fd = -1;
     a->dae_fd = -1;
+    a->ses_fd = -1;
 
     while ((ch = getopt(argc, argv, "dfUs:x:h")) != -1)
     {
