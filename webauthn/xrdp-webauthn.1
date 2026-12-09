@@ -12,7 +12,7 @@
 .\" See the License for the specific language governing permissions and
 .\" limitations under the License.
 .\"
-.Dd December 4, 2026
+.Dd December 9, 2026
 .Dt XRDP-WEBAUTHN 1
 .Os
 .Sh NAME
@@ -46,20 +46,30 @@ It advertises FIDO_2_0, no client PIN protocol (the PIN is requested by the
 client machine) and no U2F.
 CTAPHID cancel is forwarded to the client.
 .Pp
-Before creating a device the agent sends an API version request to the client.
-If the client does not answer within 5 seconds, the worker exits and no
-device is created.
+The device stays in place for as long as the agent runs, whether a client
+is connected or not: browsers look for devices when a request starts, and
+are not told about a virtual device that appears later.
+A request made while no client is connected waits for the next one, for up
+to 2 minutes, and a request that was out at a client that went away is sent
+again to the next one.
 .Pp
 Unless
 .Fl f
-is given, a small supervisor process starts the worker and starts it again,
-5 seconds after it exits, until it receives
-.Dv SIGTERM .
-The worker connects to the channel and to the daemon, and then enters
+is given, the agent runs as two processes.
+The worker connects to the daemon, which creates the device, and then enters
 .Xr capsicum 4
-mode with its two descriptors limited to read, write and event rights.
+mode with its descriptors limited to read, write and event rights.
 All data received from the device and from the client is parsed in that
 sandbox.
+The supervisor starts the worker, and starts it again 5 seconds after it
+exits, until it receives
+.Dv SIGTERM
+or the session ends.
+It follows the client connection state and, each time a client connects,
+opens the channel and passes it to the worker.
+The worker first sends an API version request on a new channel; if the
+client does not answer within 5 seconds, the channel is closed and opened
+again 5 seconds later.
 .Pp
 The options are as follows:
 .Bl -tag -width indent
@@ -67,7 +77,9 @@ The options are as follows:
 Debug.
 Also log to standard error.
 .It Fl f
-Do not supervise: run the worker once, in the foreground.
+Do not supervise: open the channel and run the worker once, in the
+foreground, until the channel fails.
+The client connection state is not followed.
 .It Fl s Ar socket
 Path of the
 .Xr xrdp-webauthnd 8

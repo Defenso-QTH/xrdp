@@ -25,9 +25,18 @@
  * (MS-RDPEWA). All parsing of data coming from the device and from the
  * client happens here, in a Capsicum sandbox.
  *
- * Structure: a minimal supervisor restarts the worker child; the child opens
- * the channel (xrdpapi connects by path, so this has to happen before the
- * sandbox), connects to the daemon, enters capability mode and serves.
+ * Structure: the worker child connects to the daemon, which creates the
+ * device, enters capability mode and serves the device for as long as the
+ * session lasts. The supervisor restarts it if it fails, follows the client
+ * connection state and opens the channel each time a client connects
+ * (xrdpapi connects by path, which capability mode forbids); it passes the
+ * channel to the worker over a socket pair.
+ *
+ * The device stays in place while no client is connected: browsers look for
+ * a device when a request starts and are not told about a cuse device that
+ * appears later. A request made while no client is connected waits for the
+ * next one, and a request that was out at a client that went away is sent
+ * again to the next one.
  */
 
 #if defined(HAVE_CONFIG_H)
@@ -62,11 +71,18 @@
 #define CHANNEL_NAME "WebAuthN_Channel"
 #define PROBE_TIMEOUT_MS 5000
 #define HELLO_TIMEOUT_MS 5000
-#define RESTART_DELAY_S 5
+#define RESTART_DELAY_MS 5000       /* worker restart, channel reopening */
+#define OPEN_RETRY_MS 1000          /* channel not open yet after connect */
 #define REQUEST_TIMEOUT_MS 120000   /* sent to the client */
 #define REQUEST_SLACK_MS 5000       /* extra wait for the reply */
 #define AMBIGUITY_WAIT_MS 50
 #define STALE_GIVEUP_MS 30000       /* wait for a cancelled request */
+
+/* control messages, supervisor -> worker */
+#define CTL_CHANNEL 'C'             /* a new channel, its descriptor attached */
+#define CTL_DISCONNECTED 'D'        /* the client went away */
+/* worker -> supervisor */
+#define CTL_LOST 'L'                /* the channel failed: open another */
 
 struct agent
 {
@@ -77,16 +93,25 @@ struct agent
     int allow_unsandboxed;
 
     /* descriptors */
-    void *wts;                  /* xrdpapi channel handle, NULL with -x */
-    int dvc_fd;
+    int dvc_fd;                 /* channel, -1 while there is none */
     int dae_fd;
-    int ses_fd;                 /* xrdpapi session state events, or -1 */
+    int ctl_fd;                 /* worker <-> supervisor, -1 with -f */
+
+    /* channel state */
+    enum
+    {
+        CH_NONE,                /* no channel */
+        CH_PROBING,             /* API version request out */
+        CH_READY
+    } ch;
+    uint64_t probe_deadline;
 
     /* protocol state */
     struct ctaphid hid;
     struct rdpewa_reasm reasm;
     int pend_active;            /* a CTAP request is out at the client */
     int queued;                 /* host request waiting for the client */
+    uint64_t queued_deadline;
     uint8_t pend_txid[16];
     uint64_t pend_deadline;
     unsigned int cmd5_out;      /* command 5 requests without reply: 0/1 */
@@ -156,38 +181,24 @@ now_ms(void)
 }
 
 /*****************************************************************************/
-/* Channel I/O: xrdpapi, or a unix stream socket with -x */
+/* Channel I/O. The channel is a stream socket: from xrdpapi, which only
+ * reads and writes it after the open, or the -x socket. */
 
 /* Returns bytes read, 0 if nothing is available, -1 if the channel is gone */
 static int
 dvc_read(struct agent *a, uint8_t *buf, size_t size)
 {
-    if (a->wts != NULL)
-    {
-        unsigned int got = 0;
+    ssize_t n = recv(a->dvc_fd, buf, size, 0);
 
-        if (!WTSVirtualChannelRead(a->wts, 0, (char *)buf,
-                                   (unsigned int)size, &got))
-        {
-            return -1;
-        }
-        return (int)got;
-    }
-    else
+    if (n > 0)
     {
-        ssize_t n = recv(a->dvc_fd, buf, size, 0);
-
-        if (n > 0)
-        {
-            return (int)n;
-        }
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK ||
-                      errno == EINTR))
-        {
-            return 0;
-        }
-        return -1;
+        return (int)n;
     }
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+    {
+        return 0;
+    }
+    return -1;
 }
 
 /*****************************************************************************/
@@ -201,35 +212,18 @@ dvc_write(struct agent *a, const uint8_t *buf, size_t len)
     while (done < len)
     {
         struct pollfd pfd;
+        ssize_t n;
         int rv;
 
-        if (a->wts != NULL)
+        n = send(a->dvc_fd, buf + done, len - done, MSG_NOSIGNAL);
+        if (n > 0)
         {
-            unsigned int w = 0;
-
-            /* xrdpapi sends everything it is given, or returns 0 written
-             * when the channel is not writable at the moment */
-            if (!WTSVirtualChannelWrite(a->wts, (const char *)buf + done,
-                                        (unsigned int)(len - done), &w))
-            {
-                return -1;
-            }
-            done += w;
+            done += (size_t)n;
         }
-        else
+        else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK &&
+                 errno != EINTR)
         {
-            ssize_t n = send(a->dvc_fd, buf + done, len - done,
-                             MSG_NOSIGNAL);
-
-            if (n > 0)
-            {
-                done += (size_t)n;
-            }
-            else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK &&
-                     errno != EINTR)
-            {
-                return -1;
-            }
+            return -1;
         }
         if (done < len)
         {
@@ -253,13 +247,15 @@ dvc_write(struct agent *a, const uint8_t *buf, size_t len)
 }
 
 /*****************************************************************************/
+/* Open the channel, unsandboxed. Returns its descriptor, or -1. */
 static int
-dvc_open(struct agent *a)
+channel_open(struct agent *a, int quiet)
 {
+    int fd;
+
     if (a->dvc_path != NULL)
     {
         struct sockaddr_un sa;
-        int fd;
 
         if (strlen(a->dvc_path) >= sizeof(sa.sun_path))
         {
@@ -274,63 +270,180 @@ dvc_open(struct agent *a)
         memset(&sa, 0, sizeof(sa));
         sa.sun_family = AF_UNIX;
         strcpy(sa.sun_path, a->dvc_path);
-        if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0 ||
-                fcntl(fd, F_SETFL, O_NONBLOCK) < 0)
+        if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0)
         {
-            logmsg(LOG_ERR, "cannot connect to %s: %s", a->dvc_path,
-                   strerror(errno));
+            if (!quiet)
+            {
+                logmsg(LOG_ERR, "cannot connect to %s: %s", a->dvc_path,
+                       strerror(errno));
+            }
             close(fd);
             return -1;
         }
-        a->dvc_fd = fd;
-        return 0;
     }
     else
     {
+        void *wts;
         void *info = NULL;
         unsigned int info_len = 0;
-        WTS_CONNECTSTATE_CLASS state = WTSDisconnected;
 
-        a->wts = WTSVirtualChannelOpenEx(WTS_CURRENT_SESSION, CHANNEL_NAME,
-                                         WTS_CHANNEL_OPTION_DYNAMIC);
-        if (a->wts == NULL)
+        wts = WTSVirtualChannelOpenEx(WTS_CURRENT_SESSION, CHANNEL_NAME,
+                                      WTS_CHANNEL_OPTION_DYNAMIC);
+        if (wts == NULL)
         {
-            logmsg(LOG_ERR, "cannot open channel %s", CHANNEL_NAME);
+            if (!quiet)
+            {
+                logmsg(LOG_ERR, "cannot open channel %s", CHANNEL_NAME);
+            }
             return -1;
         }
-        if (!WTSVirtualChannelQuery(a->wts, WTSVirtualFileHandle, &info,
-                                    &info_len) ||
-                info == NULL || info_len != sizeof(int))
+        fd = -1;
+        if (WTSVirtualChannelQuery(wts, WTSVirtualFileHandle, &info,
+                                   &info_len) &&
+                info != NULL && info_len == sizeof(int))
+        {
+            int wfd;
+
+            memcpy(&wfd, info, sizeof(int));
+            fd = dup(wfd);
+        }
+        WTSFreeMemory(info);
+        /* closes the handle's own descriptor only */
+        WTSVirtualChannelClose(wts);
+        if (fd < 0)
         {
             logmsg(LOG_ERR, "cannot get the channel descriptor");
-            WTSFreeMemory(info);
             return -1;
         }
-        memcpy(&a->dvc_fd, info, sizeof(int));
-        WTSFreeMemory(info);
+    }
+    if (fcntl(fd, F_SETFL, O_NONBLOCK) < 0)
+    {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
 
-        /* chansrv keeps the channel socket open, silent, when the client
-         * disconnects: watch the session state to know when it is gone */
-        if (!WTSRegisterSessionNotificationEx(WTS_CURRENT_SERVER_HANDLE,
-                                              &a->ses_fd, 0, NULL))
+/*****************************************************************************/
+/* Control messages between the supervisor and the worker */
+static int
+ctl_send(int sock, uint8_t msg, int fd)
+{
+    struct msghdr mh;
+    struct iovec iov;
+    union
+    {
+        struct cmsghdr hdr;
+        char buf[CMSG_SPACE(sizeof(int))];
+    } cm;
+
+    memset(&mh, 0, sizeof(mh));
+    iov.iov_base = &msg;
+    iov.iov_len = 1;
+    mh.msg_iov = &iov;
+    mh.msg_iovlen = 1;
+    if (fd >= 0)
+    {
+        struct cmsghdr *c;
+
+        memset(&cm, 0, sizeof(cm));
+        mh.msg_control = cm.buf;
+        mh.msg_controllen = sizeof(cm.buf);
+        c = CMSG_FIRSTHDR(&mh);
+        c->cmsg_level = SOL_SOCKET;
+        c->cmsg_type = SCM_RIGHTS;
+        c->cmsg_len = CMSG_LEN(sizeof(int));
+        memcpy(CMSG_DATA(c), &fd, sizeof(int));
+    }
+    return sendmsg(sock, &mh, MSG_NOSIGNAL) == 1 ? 0 : -1;
+}
+
+/* Returns the message, 0 at EOF or on error, -1 if there is none yet; *fd
+ * gets a descriptor that came with it, or -1 */
+static int
+ctl_recv(int sock, int *fd)
+{
+    struct msghdr mh;
+    struct iovec iov;
+    struct cmsghdr *c;
+    uint8_t msg;
+    ssize_t n;
+    union
+    {
+        struct cmsghdr hdr;
+        char buf[CMSG_SPACE(sizeof(int))];
+    } cm;
+
+    *fd = -1;
+    memset(&mh, 0, sizeof(mh));
+    iov.iov_base = &msg;
+    iov.iov_len = 1;
+    mh.msg_iov = &iov;
+    mh.msg_iovlen = 1;
+    mh.msg_control = cm.buf;
+    mh.msg_controllen = sizeof(cm.buf);
+    n = recvmsg(sock, &mh, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+    {
+        return -1;
+    }
+    for (c = CMSG_FIRSTHDR(&mh); n > 0 && c != NULL; c = CMSG_NXTHDR(&mh, c))
+    {
+        if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS &&
+                c->cmsg_len == CMSG_LEN(sizeof(int)))
         {
-            logmsg(LOG_ERR, "cannot register for session notifications");
-            return -1;
+            memcpy(fd, CMSG_DATA(c), sizeof(int));
         }
-        if (!WTSQuerySessionInformationA(WTS_CURRENT_SERVER_HANDLE,
-                                         WTS_CURRENT_SESSION, WTSConnectState,
-                                         &state, NULL, NULL) ||
-                state != WTSConnected)
+    }
+    if (n != 1 || (mh.msg_flags & MSG_CTRUNC))
+    {
+        if (*fd >= 0)
         {
-            logmsg(LOG_ERR, "no client connected");
-            return -1;
+            close(*fd);
+            *fd = -1;
         }
         return 0;
+    }
+    return msg;
+}
+
+/*****************************************************************************/
+/* The channel failed or the client went away. A request out at the client
+ * is sent again to the next one. Tells the supervisor if notify is set. */
+static void
+channel_drop(struct agent *a, int notify)
+{
+    int had = a->dvc_fd >= 0;
+
+    if (had)
+    {
+        close(a->dvc_fd);
+        a->dvc_fd = -1;
+    }
+    a->ch = CH_NONE;
+    rdpewa_reasm_init(&a->reasm);
+    a->cmd5_out = 0;
+    a->cancel_out = 0;
+    a->stale = 0;
+    if (a->pend_active)
+    {
+        a->pend_active = 0;
+        a->queued = 1;
+        a->queued_deadline = now_ms() + REQUEST_TIMEOUT_MS;
+    }
+    if (had && a->queued)
+    {
+        LOG_DBG("request held until a client is connected");
+    }
+    if (notify && a->ctl_fd >= 0)
+    {
+        ctl_send(a->ctl_fd, CTL_LOST, -1);
     }
 }
 
 /*****************************************************************************/
-/* Send an encoded request for the given command */
+/* Send an encoded request for the given command. Returns -1 if the channel
+ * failed (and is dropped), -2 if the request cannot be encoded. */
 static int
 send_request(struct agent *a, const struct rdpewa_request *req)
 {
@@ -339,80 +452,43 @@ send_request(struct agent *a, const struct rdpewa_request *req)
     if (n < 0)
     {
         logmsg(LOG_ERR, "cannot encode request");
+        return -2;
+    }
+    if (dvc_write(a, g_wire, (size_t)n) != 0)
+    {
+        logmsg(LOG_NOTICE, "cannot write to the channel");
+        channel_drop(a, 1);
         return -1;
     }
-    return dvc_write(a, g_wire, (size_t)n);
+    return 0;
 }
 
 /*****************************************************************************/
-/* Ask the client for its API version; no valid answer = no WebAuthn here */
-static int
-probe_client(struct agent *a)
+/* A new channel: ask the client for its API version. No valid answer means
+ * no WebAuthn on this client. */
+static void
+channel_attach(struct agent *a, int fd, uint64_t now)
 {
-    uint64_t deadline = now_ms() + PROBE_TIMEOUT_MS;
-    uint8_t buf[256];
+    cap_rights_t r;
 
+    channel_drop(a, 0);
+    cap_rights_init(&r, CAP_READ, CAP_WRITE, CAP_EVENT);
+    if (cap_rights_limit(fd, &r) < 0 &&
+            !(errno == ENOSYS && a->allow_unsandboxed))
+    {
+        logmsg(LOG_ERR, "cap_rights_limit(channel): %s", strerror(errno));
+        close(fd);
+        return;
+    }
+    a->dvc_fd = fd;
     memset(&g_req, 0, sizeof(g_req));
     g_req.command = RDPEWA_CMD_API_VERSION;
     if (send_request(a, &g_req) != 0)
     {
-        return -1;
+        return;
     }
-    rdpewa_reasm_init(&a->reasm);
-    for (;;)
-    {
-        struct pollfd pfd;
-        uint64_t t = now_ms();
-        int rv;
-
-        if (t >= deadline)
-        {
-            logmsg(LOG_NOTICE, "no answer from the client to the API "
-                   "version probe, giving up");
-            return -1;
-        }
-        pfd.fd = a->dvc_fd;
-        pfd.events = POLLIN;
-        pfd.revents = 0;
-        rv = poll(&pfd, 1, (int)(deadline - t));
-        if (rv < 0 && errno != EINTR)
-        {
-            return -1;
-        }
-        if (rv <= 0)
-        {
-            continue;
-        }
-        rv = dvc_read(a, buf, sizeof(buf));
-        if (rv < 0)
-        {
-            logmsg(LOG_NOTICE, "channel closed during the probe");
-            return -1;
-        }
-        if (rv > 0 && rdpewa_reasm_feed(&a->reasm, buf, (size_t)rv) != 0)
-        {
-            return -1;
-        }
-        rv = rdpewa_reasm_next(&a->reasm, RDPEWA_KIND_U32, 0, &g_reply);
-        if (rv < 0)
-        {
-            logmsg(LOG_NOTICE, "malformed probe answer");
-            return -1;
-        }
-        if (rv == 1)
-        {
-            if (g_reply.hresult < 0)
-            {
-                logmsg(LOG_NOTICE, "client refused the probe: 0x%08x",
-                       (unsigned int)g_reply.hresult);
-                return -1;
-            }
-            logmsg(LOG_INFO, "client WebAuthn API version %u",
-                   (unsigned int)g_reply.value);
-            rdpewa_reasm_init(&a->reasm);
-            return 0;
-        }
-    }
+    a->ch = CH_PROBING;
+    a->probe_deadline = now + PROBE_TIMEOUT_MS;
 }
 
 /*****************************************************************************/
@@ -481,26 +557,18 @@ static int
 sandbox(struct agent *a)
 {
     cap_rights_t rio;
-    cap_rights_t rdvc;
     cap_rights_t rnone;
     cap_rights_t rerr;
     cap_rights_t rsys;
-    cap_rights_t rses;
     int maxfd = getdtablesize();
     unsigned int mode = 0;
     int fd;
 
+    /* the daemon, the channel (-f) and the supervisor */
     cap_rights_init(&rio, CAP_READ, CAP_WRITE, CAP_EVENT);
-    cap_rights_init(&rdvc, CAP_READ, CAP_WRITE, CAP_EVENT);
-    if (a->wts != NULL)
-    {
-        /* WTSVirtualChannelRead/Write set SO_NOSIGPIPE on every call */
-        cap_rights_set(&rdvc, CAP_SETSOCKOPT);
-    }
     cap_rights_init(&rnone);
     cap_rights_init(&rerr, CAP_WRITE);
     cap_rights_init(&rsys, CAP_WRITE);
-    cap_rights_init(&rses, CAP_READ, CAP_EVENT);
 
     if (maxfd > 4096)
     {
@@ -514,17 +582,9 @@ sandbox(struct agent *a)
         {
             continue;
         }
-        if (fd == a->dvc_fd)
-        {
-            r = &rdvc;
-        }
-        else if (fd == a->dae_fd)
+        if (fd == a->dvc_fd || fd == a->dae_fd || fd == a->ctl_fd)
         {
             r = &rio;
-        }
-        else if (fd == a->ses_fd)
-        {
-            r = &rses;
         }
         else if (fd == STDERR_FILENO)
         {
@@ -639,19 +699,24 @@ abandon_request(struct agent *a, uint64_t now)
     g_req.command = RDPEWA_CMD_CANCEL;
     g_req.has_txid = 1;
     memcpy(g_req.txid, a->pend_txid, 16);
-    a->cancel_out++;
-    return send_request(a, &g_req);
+    if (send_request(a, &g_req) == 0)
+    {
+        a->cancel_out++;
+    }
+    return 0;
 }
 
 /*****************************************************************************/
-/* Send the queued host request if the client has no command 5 outstanding */
+/* Send the queued host request if a client is there and has no command 5
+ * outstanding */
 static int
 try_send(struct agent *a, uint64_t now)
 {
     size_t len;
     const uint8_t *req;
+    int rv;
 
-    if (!a->queued || a->cmd5_out > 0)
+    if (!a->queued || a->ch != CH_READY || a->cmd5_out > 0)
     {
         return 0;
     }
@@ -679,9 +744,17 @@ try_send(struct agent *a, uint64_t now)
     g_req.request_len = len;
     LOG_DBG("forwarding CTAP command 0x%02x (%zu bytes) for %s", req[0], len,
             g_req.rpid);
-    if (send_request(a, &g_req) != 0)
+    rv = send_request(a, &g_req);
+    if (rv == -1)
     {
-        return -1;
+        /* the channel is gone: wait for the next one */
+        a->queued = 1;
+        return 0;
+    }
+    if (rv != 0)
+    {
+        respond_status(a, CTAP1_ERR_OTHER);
+        return 0;
     }
     memcpy(a->pend_txid, g_req.txid, 16);
     a->pend_active = 1;
@@ -731,12 +804,17 @@ handle_request(struct agent *a, uint64_t now)
             return 0;
     }
 
-    if (a->cmd5_out > 0)
+    if (a->ch != CH_READY)
+    {
+        LOG_DBG("no client, request held until one is connected");
+    }
+    else if (a->cmd5_out > 0)
     {
         LOG_DBG("client still busy with a cancelled request, request "
                 "queued");
     }
     a->queued = 1;
+    a->queued_deadline = now + REQUEST_TIMEOUT_MS;
     return try_send(a, now);
 }
 
@@ -870,15 +948,37 @@ deliver_reply(struct agent *a, const struct rdpewa_reply *r)
 }
 
 /*****************************************************************************/
-/* Extract and dispatch complete replies. Returns -1 to stop serving. */
-static int
+/* The answer to the API version probe */
+static void
+probe_reply(struct agent *a, const struct rdpewa_reply *r, uint64_t now)
+{
+    if (r->hresult < 0)
+    {
+        logmsg(LOG_NOTICE, "client refused the probe: 0x%08x",
+               (unsigned int)r->hresult);
+        channel_drop(a, 1);
+        return;
+    }
+    logmsg(LOG_INFO, "client WebAuthn API version %u",
+           (unsigned int)r->value);
+    a->ch = CH_READY;
+    try_send(a, now);
+}
+
+/*****************************************************************************/
+/* Extract and dispatch complete replies */
+static void
 process_replies(struct agent *a, int idle)
 {
-    for (;;)
+    while (a->ch != CH_NONE)
     {
         unsigned int kinds = 0;
         int rv;
 
+        if (a->ch == CH_PROBING)
+        {
+            kinds |= RDPEWA_KIND_U32;
+        }
         if (a->cmd5_out > 0)
         {
             kinds |= RDPEWA_KIND_WEBAUTHN;
@@ -892,21 +992,26 @@ process_replies(struct agent *a, int idle)
             if (a->reasm.len > a->reasm.consumed)
             {
                 logmsg(LOG_ERR, "unexpected data from the client");
-                return -1;
+                channel_drop(a, 1);
             }
-            return 0;
+            return;
         }
         rv = rdpewa_reasm_next(&a->reasm, kinds, idle, &g_reply);
         if (rv < 0)
         {
             logmsg(LOG_ERR, "malformed data from the client");
-            return -1;
+            channel_drop(a, 1);
+            return;
         }
         if (rv == 0)
         {
-            return 0;
+            return;
         }
-        if (g_reply.kind == RDPEWA_KIND_HRESULT)
+        if (g_reply.kind == RDPEWA_KIND_U32)
+        {
+            probe_reply(a, &g_reply, now_ms());
+        }
+        else if (g_reply.kind == RDPEWA_KIND_HRESULT)
         {
             a->cancel_out--;
         }
@@ -917,10 +1022,7 @@ process_replies(struct agent *a, int idle)
             {
                 a->stale = 0;
                 LOG_DBG("dropping the reply of a cancelled request");
-                if (try_send(a, now_ms()) != 0)
-                {
-                    return -1;
-                }
+                try_send(a, now_ms());
             }
             else if (a->pend_active)
             {
@@ -936,7 +1038,7 @@ process_replies(struct agent *a, int idle)
 }
 
 /*****************************************************************************/
-static int
+static void
 dvc_input(struct agent *a)
 {
     uint8_t buf[2048];
@@ -949,7 +1051,8 @@ dvc_input(struct agent *a)
         if (n < 0)
         {
             logmsg(LOG_INFO, "channel closed by the client side");
-            return -1;
+            channel_drop(a, 1);
+            return;
         }
         if (n == 0)
         {
@@ -958,48 +1061,60 @@ dvc_input(struct agent *a)
         if (rdpewa_reasm_feed(&a->reasm, buf, (size_t)n) != 0)
         {
             logmsg(LOG_ERR, "reply too large");
-            return -1;
+            channel_drop(a, 1);
+            return;
         }
     }
-    return process_replies(a, 0);
+    process_replies(a, 0);
 }
 
 /*****************************************************************************/
-/* Read a session state event; returns 0 once the client is gone */
+/* A message from the supervisor. Returns -1 to stop serving. */
 static int
-session_connected(struct agent *a)
+ctl_input(struct agent *a, uint64_t now)
 {
-    struct xrdp_chan_session_state st;
-    ssize_t n = recv(a->ses_fd, &st, sizeof(st), 0);
+    for (;;)
+    {
+        int fd;
+        int msg = ctl_recv(a->ctl_fd, &fd);
 
-    if (n < 0 && (errno == EINTR || errno == EAGAIN))
-    {
-        return 1;
+        if (msg < 0)
+        {
+            return 0;
+        }
+        if (msg == 0)
+        {
+            logmsg(LOG_INFO, "supervisor gone");
+            return -1;
+        }
+        if (msg == CTL_CHANNEL && fd >= 0)
+        {
+            LOG_DBG("new channel");
+            channel_attach(a, fd, now);
+            continue;
+        }
+        if (fd >= 0)
+        {
+            close(fd);
+        }
+        if (msg == CTL_DISCONNECTED)
+        {
+            logmsg(LOG_NOTICE, "client disconnected");
+            channel_drop(a, 0);
+        }
     }
-    if (n != (ssize_t)sizeof(st))
-    {
-        /* chansrv is gone, or a short event */
-        return 0;
-    }
-    return st.is_connected != 0;
 }
 
 /*****************************************************************************/
-/* Fail a request the host is waiting for, then end the worker */
-static int
-leave(struct agent *a)
+static void
+min_timeout(int *timeout, uint64_t deadline, uint64_t now)
 {
-    if (ctaphid_is_pending(&a->hid))
+    int t = deadline <= now ? 0 : (int)(deadline - now);
+
+    if (*timeout < 0 || t < *timeout)
     {
-        respond_status(a, CTAP2_ERR_KEEPALIVE_CANCEL);
+        *timeout = t;
     }
-    if (daemon_flush(a) == 0)
-    {
-        /* the device goes away with the connection: leave the
-         * host a moment to read the error */
-        usleep(300000);
-    }
-    return -1;
 }
 
 /*****************************************************************************/
@@ -1007,7 +1122,6 @@ static int
 serve(struct agent *a)
 {
     ctaphid_init(&a->hid, arc4random());
-    rdpewa_reasm_init(&a->reasm);
 
     for (;;)
     {
@@ -1018,23 +1132,19 @@ serve(struct agent *a)
 
         if (a->pend_active)
         {
-            int t = a->pend_deadline <= now ? 0 :
-                    (int)(a->pend_deadline - now);
-
-            if (timeout < 0 || t < timeout)
-            {
-                timeout = t;
-            }
+            min_timeout(&timeout, a->pend_deadline, now);
         }
         if (a->stale)
         {
-            int t = a->stale_deadline <= now ? 0 :
-                    (int)(a->stale_deadline - now);
-
-            if (timeout < 0 || t < timeout)
-            {
-                timeout = t;
-            }
+            min_timeout(&timeout, a->stale_deadline, now);
+        }
+        if (a->ch == CH_PROBING)
+        {
+            min_timeout(&timeout, a->probe_deadline, now);
+        }
+        if (a->queued)
+        {
+            min_timeout(&timeout, a->queued_deadline, now);
         }
         if (a->reasm.len > 0 && a->cmd5_out > 0 && a->cancel_out > 0 &&
                 (timeout < 0 || timeout > AMBIGUITY_WAIT_MS))
@@ -1042,13 +1152,14 @@ serve(struct agent *a)
             timeout = AMBIGUITY_WAIT_MS;
         }
 
+        /* poll(2) ignores negative descriptors */
         pfd[0].fd = a->dvc_fd;
         pfd[0].events = POLLIN;
         pfd[0].revents = 0;
         pfd[1].fd = a->dae_fd;
         pfd[1].events = POLLIN | (a->have_held ? POLLOUT : 0);
         pfd[1].revents = 0;
-        pfd[2].fd = a->ses_fd;
+        pfd[2].fd = a->ctl_fd;
         pfd[2].events = POLLIN;
         pfd[2].revents = 0;
         rv = poll(pfd, 3, timeout);
@@ -1070,42 +1181,51 @@ serve(struct agent *a)
             }
             if (pfd[0].revents & (POLLIN | POLLHUP | POLLERR))
             {
-                if (dvc_input(a) != 0)
+                dvc_input(a);
+            }
+            if (pfd[2].revents & (POLLIN | POLLHUP | POLLERR))
+            {
+                if (ctl_input(a, now) != 0)
                 {
                     return -1;
                 }
-            }
-            if ((pfd[2].revents & (POLLIN | POLLHUP | POLLERR)) &&
-                    !session_connected(a))
-            {
-                logmsg(LOG_NOTICE, "client disconnected, restarting");
-                return leave(a);
             }
         }
         else if (rv == 0 && a->reasm.len > 0)
         {
             /* nothing more arrived: a lone HRESULT is a cancel answer */
-            if (process_replies(a, 1) != 0)
-            {
-                return -1;
-            }
+            process_replies(a, 1);
         }
 
         ctaphid_tick(&a->hid, now);
+        if (a->ch == CH_PROBING && now >= a->probe_deadline)
+        {
+            logmsg(LOG_NOTICE, "no answer from the client to the API "
+                   "version probe");
+            channel_drop(a, 1);
+        }
         if (a->pend_active && now >= a->pend_deadline)
         {
             logmsg(LOG_NOTICE, "no reply from the client, giving up");
             respond_status(a, CTAP2_ERR_USER_ACTION_TIMEOUT);
-            if (abandon_request(a, now) != 0)
-            {
-                return -1;
-            }
+            abandon_request(a, now);
+        }
+        if (a->queued && now >= a->queued_deadline)
+        {
+            logmsg(LOG_NOTICE, "no client to send the request to, giving up");
+            a->queued = 0;
+            respond_status(a, CTAP2_ERR_USER_ACTION_TIMEOUT);
         }
         if (a->stale && now >= a->stale_deadline)
         {
             logmsg(LOG_ERR, "cancelled request not answered within %d ms, "
-                   "restarting", STALE_GIVEUP_MS);
-            return leave(a);
+                   "closing the channel", STALE_GIVEUP_MS);
+            channel_drop(a, 1);
+        }
+        if (a->ctl_fd < 0 && a->ch == CH_NONE)
+        {
+            /* -f: there is no other channel to come */
+            return -1;
         }
         if (daemon_flush(a) != 0)
         {
@@ -1121,15 +1241,9 @@ run_child(struct agent *a)
 {
     signal(SIGPIPE, SIG_IGN);
     signal(SIGTERM, SIG_DFL);
+    signal(SIGINT, SIG_DFL);
 
-    if (dvc_open(a) != 0)
-    {
-        return 1;
-    }
-    if (probe_client(a) != 0)
-    {
-        return 1;
-    }
+    rdpewa_reasm_init(&a->reasm);
     if (daemon_connect(a) != 0)
     {
         return 1;
@@ -1137,6 +1251,14 @@ run_child(struct agent *a)
     if (sandbox(a) != 0)
     {
         return 1;
+    }
+    if (a->dvc_fd >= 0)
+    {
+        /* -f: the channel opened before the sandbox */
+        int fd = a->dvc_fd;
+
+        a->dvc_fd = -1;
+        channel_attach(a, fd, now_ms());
     }
     serve(a);
     return 1;
@@ -1157,51 +1279,234 @@ on_term(int sig)
 }
 
 /*****************************************************************************/
-/* The supervisor: restart the worker until told to stop */
+/* Client connection state from chansrv: 1 connected, 0 disconnected, -1 if
+ * the session is gone */
+static int
+session_event(int ses_fd, int connected)
+{
+    struct xrdp_chan_session_state st;
+    ssize_t n = recv(ses_fd, &st, sizeof(st), MSG_DONTWAIT);
+
+    if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
+    {
+        return connected;
+    }
+    if (n != (ssize_t)sizeof(st))
+    {
+        return -1;
+    }
+    return st.is_connected != 0;
+}
+
+/*****************************************************************************/
+static pid_t
+start_worker(struct agent *a, int *ctl, int ses_fd)
+{
+    int sv[2];
+    pid_t pid;
+
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) < 0)
+    {
+        logmsg(LOG_ERR, "socketpair: %s", strerror(errno));
+        return -1;
+    }
+    pid = fork();
+    if (pid < 0)
+    {
+        logmsg(LOG_ERR, "fork: %s", strerror(errno));
+        close(sv[0]);
+        close(sv[1]);
+        return -1;
+    }
+    if (pid == 0)
+    {
+        close(sv[0]);
+        if (ses_fd >= 0)
+        {
+            close(ses_fd);
+        }
+        a->ctl_fd = sv[1];
+        _exit(run_child(a));
+    }
+    close(sv[1]);
+    *ctl = sv[0];
+    g_child = pid;
+    if (g_term)
+    {
+        kill(pid, SIGTERM);
+    }
+    return pid;
+}
+
+/*****************************************************************************/
+/* The supervisor: keeps a worker running, and gives it a channel each time a
+ * client is connected */
 static int
 supervise(struct agent *a)
 {
     struct sigaction sa;
+    int ses_fd = -1;
+    int connected = 1;          /* always, with -x */
+    int ctl = -1;
+    int has_channel = 0;
+    int open_failed = 0;
+    uint64_t next_start = 0;
+    uint64_t next_open = 0;
+    pid_t pid = -1;
 
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = on_term;
     sigemptyset(&sa.sa_mask);
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGINT, &sa, NULL);
+    signal(SIGPIPE, SIG_IGN);
+
+    if (a->dvc_path == NULL)
+    {
+        WTS_CONNECTSTATE_CLASS state = WTSDisconnected;
+
+        /* chansrv keeps a channel socket open, silent, when the client
+         * disconnects: the session state says when it is gone */
+        if (!WTSRegisterSessionNotificationEx(WTS_CURRENT_SERVER_HANDLE,
+                                              &ses_fd, 0, NULL) ||
+                !WTSQuerySessionInformationA(WTS_CURRENT_SERVER_HANDLE,
+                                             WTS_CURRENT_SESSION,
+                                             WTSConnectState, &state,
+                                             NULL, NULL))
+        {
+            logmsg(LOG_ERR, "cannot register for session notifications");
+            return 1;
+        }
+        connected = state == WTSConnected;
+    }
 
     while (!g_term)
     {
-        pid_t pid = fork();
-        int status = 0;
-        int i;
+        struct pollfd pfd[2];
+        uint64_t now = now_ms();
+        int timeout = -1;
+        int status;
+
+        if (pid > 0 && waitpid(pid, &status, WNOHANG) == pid)
+        {
+            logmsg(LOG_INFO, "worker %d ended (status 0x%x)", (int)pid,
+                   (unsigned int)status);
+            g_child = 0;
+            pid = -1;
+            close(ctl);
+            ctl = -1;
+            next_start = now + RESTART_DELAY_MS;
+        }
+        if (pid < 0 && now >= next_start)
+        {
+            pid = start_worker(a, &ctl, ses_fd);
+            has_channel = 0;
+            next_open = now;
+            if (pid < 0)
+            {
+                next_start = now + RESTART_DELAY_MS;
+            }
+        }
+        if (pid > 0 && connected && !has_channel && now >= next_open)
+        {
+            int fd = channel_open(a, open_failed);
+
+            if (fd >= 0)
+            {
+                if (ctl_send(ctl, CTL_CHANNEL, fd) == 0)
+                {
+                    has_channel = 1;
+                }
+                close(fd);
+                open_failed = 0;
+            }
+            else
+            {
+                /* the client may not be ready for it yet */
+                open_failed = 1;
+                next_open = now + OPEN_RETRY_MS;
+            }
+        }
 
         if (pid < 0)
         {
-            logmsg(LOG_ERR, "fork: %s", strerror(errno));
+            min_timeout(&timeout, next_start, now);
         }
-        else if (pid == 0)
+        else if (connected && !has_channel)
         {
-            _exit(run_child(a));
+            min_timeout(&timeout, next_open, now);
         }
-        else
+        if (pid > 0 && (timeout < 0 || timeout > 1000))
         {
-            g_child = pid;
-            if (g_term)
-            {
-                kill(pid, SIGTERM);
-            }
-            while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
-            {
-            }
-            g_child = 0;
-            logmsg(LOG_INFO, "worker %d ended (status 0x%x)", (int)pid,
-                   (unsigned int)status);
+            /* check on the worker now and then */
+            timeout = 1000;
         }
-        for (i = 0; i < RESTART_DELAY_S * 10 && !g_term; ++i)
+        pfd[0].fd = ctl;
+        pfd[0].events = POLLIN;
+        pfd[0].revents = 0;
+        pfd[1].fd = ses_fd;
+        pfd[1].events = POLLIN;
+        pfd[1].revents = 0;
+        if (poll(pfd, 2, timeout) <= 0)
         {
-            struct timespec ts = { 0, 100000000 };
+            continue;
+        }
+        now = now_ms();
 
-            nanosleep(&ts, NULL);
+        if (pfd[1].revents & (POLLIN | POLLHUP | POLLERR))
+        {
+            int c = session_event(ses_fd, connected);
+
+            if (c < 0)
+            {
+                logmsg(LOG_INFO, "session ended");
+                break;
+            }
+            if (c != connected)
+            {
+                connected = c;
+                LOG_DBG("client %s", c ? "connected" : "disconnected");
+                if (!c && has_channel)
+                {
+                    ctl_send(ctl, CTL_DISCONNECTED, -1);
+                    has_channel = 0;
+                }
+                open_failed = 0;
+                next_open = now;
+            }
+        }
+        if (ctl >= 0 && (pfd[0].revents & (POLLIN | POLLHUP | POLLERR)))
+        {
+            int fd;
+            int msg;
+
+            while ((msg = ctl_recv(ctl, &fd)) > 0)
+            {
+                if (fd >= 0)
+                {
+                    close(fd);
+                }
+                if (msg == CTL_LOST)
+                {
+                    has_channel = 0;
+                    next_open = now + RESTART_DELAY_MS;
+                }
+            }
+            if (msg == 0)
+            {
+                /* the worker is ending: reaped above */
+                struct timespec ts = { 0, 100000000 };
+
+                nanosleep(&ts, NULL);
+            }
+        }
+    }
+
+    if (pid > 0)
+    {
+        kill(pid, SIGTERM);
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR)
+        {
         }
     }
     return 0;
@@ -1214,7 +1519,8 @@ usage(void)
     fprintf(stderr,
             "usage: xrdp-webauthn [-dfU] [-s socket] [-x dvc-socket]\n"
             "  -d  debug: log to stderr as well\n"
-            "  -f  no supervisor: run the worker once in the foreground\n"
+            "  -f  no supervisor: run the worker once in the foreground, "
+            "until the channel fails\n"
             "  -U  continue if capability mode is not available\n"
             "  -s  daemon socket (default " DEFAULT_SOCKET_PATH ")\n"
             "  -x  use a unix stream socket instead of the xrdpapi "
@@ -1232,7 +1538,7 @@ main(int argc, char **argv)
     a->socket_path = DEFAULT_SOCKET_PATH;
     a->dvc_fd = -1;
     a->dae_fd = -1;
-    a->ses_fd = -1;
+    a->ctl_fd = -1;
 
     while ((ch = getopt(argc, argv, "dfUs:x:h")) != -1)
     {
@@ -1286,6 +1592,12 @@ main(int argc, char **argv)
 
     if (foreground)
     {
+        /* one channel, without following the client connection */
+        a->dvc_fd = channel_open(a, 0);
+        if (a->dvc_fd < 0)
+        {
+            return 1;
+        }
         return run_child(a);
     }
     return supervise(a);
