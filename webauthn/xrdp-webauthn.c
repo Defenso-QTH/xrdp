@@ -847,15 +847,19 @@ daemon_input(struct agent *a, uint64_t now)
 static void
 deliver_reply(struct agent *a, const struct rdpewa_reply *r)
 {
+    /* Not CTAP2_ERR_OPERATION_DENIED: with the built-in user verification
+     * that getInfo advertises, it means that the verification failed, and
+     * the browser sends the request again, asking the user for the PIN on
+     * the client again, for example after a click on cancel there */
     if (r->hresult < 0)
     {
         LOG_DBG("client reports failure 0x%08x", (unsigned int)r->hresult);
-        respond_status(a, CTAP2_ERR_OPERATION_DENIED);
+        respond_status(a, CTAP2_ERR_KEEPALIVE_CANCEL);
     }
     else if (!r->has_response || r->too_long)
     {
         logmsg(LOG_WARNING, "reply without a usable response");
-        respond_status(a, CTAP2_ERR_OPERATION_DENIED);
+        respond_status(a, CTAP1_ERR_OTHER);
     }
     else
     {

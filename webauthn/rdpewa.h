@@ -62,6 +62,7 @@
 #define CTAP2_ERR_KEEPALIVE_CANCEL 0x2d
 #define CTAP2_ERR_OPERATION_DENIED 0x27
 #define CTAP2_ERR_USER_ACTION_TIMEOUT 0x2f
+#define CTAP1_ERR_OTHER 0x7f
 
 /* upper bound of one reply, and of one encoded request */
 #define RDPEWA_MAX_REPLY 16384
