@@ -1299,6 +1299,37 @@ session_event(int ses_fd, int connected)
 }
 
 /*****************************************************************************/
+/* Register with chansrv for session state events. Returns 1 when done. */
+static int
+session_register(int *ses_fd, int *connected, int quiet)
+{
+    WTS_CONNECTSTATE_CLASS state = WTSDisconnected;
+    int fd = -1;
+
+    if (!WTSRegisterSessionNotificationEx(WTS_CURRENT_SERVER_HANDLE, &fd, 0,
+                                          NULL))
+    {
+        if (!quiet)
+        {
+            logmsg(LOG_NOTICE, "cannot register for session notifications "
+                   "yet, retrying");
+        }
+        return 0;
+    }
+    /* the state chansrv sent on registration */
+    if (WTSQuerySessionInformationA(WTS_CURRENT_SERVER_HANDLE,
+                                    WTS_CURRENT_SESSION, WTSConnectState,
+                                    &state, NULL, NULL))
+    {
+        *connected = state == WTSConnected;
+    }
+    *ses_fd = fd;
+    LOG_DBG("registered for session notifications, client %s",
+            *connected ? "connected" : "disconnected");
+    return 1;
+}
+
+/*****************************************************************************/
 static pid_t
 start_worker(struct agent *a, int *ctl, int ses_fd)
 {
@@ -1352,6 +1383,8 @@ supervise(struct agent *a)
     int open_failed = 0;
     uint64_t next_start = 0;
     uint64_t next_open = 0;
+    uint64_t next_register = 0;
+    int register_failed = 0;
     pid_t pid = -1;
 
     memset(&sa, 0, sizeof(sa));
@@ -1363,21 +1396,8 @@ supervise(struct agent *a)
 
     if (a->dvc_path == NULL)
     {
-        WTS_CONNECTSTATE_CLASS state = WTSDisconnected;
-
-        /* chansrv keeps a channel socket open, silent, when the client
-         * disconnects: the session state says when it is gone */
-        if (!WTSRegisterSessionNotificationEx(WTS_CURRENT_SERVER_HANDLE,
-                                              &ses_fd, 0, NULL) ||
-                !WTSQuerySessionInformationA(WTS_CURRENT_SERVER_HANDLE,
-                                             WTS_CURRENT_SESSION,
-                                             WTSConnectState, &state,
-                                             NULL, NULL))
-        {
-            logmsg(LOG_ERR, "cannot register for session notifications");
-            return 1;
-        }
-        connected = state == WTSConnected;
+        /* known once registered with chansrv */
+        connected = 0;
     }
 
     while (!g_term)
@@ -1386,6 +1406,24 @@ supervise(struct agent *a)
         uint64_t now = now_ms();
         int timeout = -1;
         int status;
+
+        if (a->dvc_path == NULL && ses_fd < 0 && now >= next_register)
+        {
+            /* chansrv keeps a channel socket open, silent, when the client
+             * disconnects: the session state says when it is gone. sesman
+             * starts chansrv after the session programs: retry until it is
+             * there. */
+            if (session_register(&ses_fd, &connected, register_failed))
+            {
+                register_failed = 0;
+                next_open = now;
+            }
+            else
+            {
+                register_failed = 1;
+                next_register = now + OPEN_RETRY_MS;
+            }
+        }
 
         if (pid > 0 && waitpid(pid, &status, WNOHANG) == pid)
         {
@@ -1428,6 +1466,10 @@ supervise(struct agent *a)
             }
         }
 
+        if (a->dvc_path == NULL && ses_fd < 0)
+        {
+            min_timeout(&timeout, next_register, now);
+        }
         if (pid < 0)
         {
             min_timeout(&timeout, next_start, now);
